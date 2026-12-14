@@ -2,13 +2,11 @@
 
 set -euo pipefail
 
-# TODO: Ensure this is the correct GitHub homepage where releases can be downloaded for omc.
 GH_REPO="https://github.com/gmeghnag/omc"
 TOOL_NAME="omc"
-TOOL_TEST="omc --help"
 
 fail() {
-	echo -e "asdf-$TOOL_NAME: $*"
+	echo -e "asdf-$TOOL_NAME: $*" >&2
 	exit 1
 }
 
@@ -19,9 +17,19 @@ if [ -n "${GITHUB_API_TOKEN:-}" ]; then
 	curl_opts=("${curl_opts[@]}" -H "Authorization: token $GITHUB_API_TOKEN")
 fi
 
+# Sort semver-ish tags: numeric triples first, pre-releases (e.g. 1.2.3-rc.1)
+# before their corresponding stable release.
 sort_versions() {
-	sed 'h; s/[+-]/./g; s/.p\([[:digit:]]\)/.z\1/; s/$/.z/; G; s/\n/ /' |
-		LC_ALL=C sort -t. -k 1,1 -k 2,2n -k 3,3n -k 4,4n -k 5,5n | awk '{print $2}'
+	awk '
+		{
+			tag = $0
+			sub(/^v/, "", tag)
+			split(tag, semver, /[.-]/)
+			key = sprintf("%08d.%08d.%08d", semver[1], semver[2], semver[3])
+			stable = (tag ~ /-/) ? 0 : 1
+			printf "%s %d %s\n", key, stable, tag
+		}' |
+		LC_ALL=C sort -k 1,1 -k 2,2 | awk '{print $3}'
 }
 
 list_github_tags() {
@@ -31,7 +39,7 @@ list_github_tags() {
 }
 
 list_all_versions() {
-	list_github_tags
+	list_github_tags | sort_versions
 }
 
 download_release() {
@@ -39,23 +47,28 @@ download_release() {
 	version="$1"
 	filename="$2"
 
-	local arch
-	arch=$(uname -m)
-	#Remap names to match GitHub releases
-	[[ $arch = "aarch64" ]] && arch="arm64"
+	local os arch
+	case "$(uname -s)" in
+	Linux) os="Linux" ;;
+	Darwin) os="Darwin" ;;
+	*)
+		fail "Unsupported operating system: $(uname -s) (omc ships binaries for linux and darwin)"
+		;;
+	esac
 
-	local supported_archs
-	supported_archs=("x86_64" "arm64")
-	[[ ! " ${supported_archs[*]} " =~ ${arch} ]] && fail "Sorry, $arch is not supported."
+	case "$(uname -m)" in
+	x86_64 | amd64) arch="x86_64" ;;
+	aarch64 | arm64) arch="arm64" ;;
+	ppc64le) arch="ppc64le" ;;
+	*)
+		fail "Unsupported architecture: $(uname -m)"
+		;;
+	esac
 
-	local platform
-	platform="$(uname)"
-	[[ $platform == "windows" ]] && platform="Windows"
+	# https://github.com/gmeghnag/omc/releases/download/v3.20.1/omc_Linux_x86_64.tar.gz
+	url="$GH_REPO/releases/download/v${version}/${TOOL_NAME}_${os}_${arch}.tar.gz"
 
-	# https://github.com/gmeghnag/omc/releases/download/v3.3.2/omc_Linux_x86_64.tar.gz
-	url="$GH_REPO/releases/download/v${version}/${TOOL_NAME}_${platform}_${arch}.tar.gz"
-
-	echo "* Downloading $TOOL_NAME release $version from $url to $filename..."
+	echo "* Downloading $TOOL_NAME release $version from $url..."
 	curl "${curl_opts[@]}" -o "$filename" -C - "$url" || fail "Could not download $url"
 }
 
@@ -70,12 +83,16 @@ install_version() {
 
 	(
 		mkdir -p "$install_path"
+
+		local binary
+		binary="${ASDF_DOWNLOAD_PATH}/${TOOL_NAME}"
+		[ -f "$binary" ] || fail "Expected $binary to exist in the downloaded release."
+
 		cp -r "$ASDF_DOWNLOAD_PATH"/* "$install_path"
 
-		# TODO: Assert omc executable exists.
-		local tool_cmd
-		tool_cmd="$(echo "$TOOL_TEST" | cut -d' ' -f1)"
-		test -x "$install_path/$tool_cmd" || fail "Expected $install_path/$tool_cmd to be executable."
+		# Smoke test the binary to catch, e.g., platform or architecture mismatches.
+		"${install_path}/${TOOL_NAME}" --help >/dev/null 2>&1 ||
+			fail "The downloaded $TOOL_NAME binary failed to run on this system."
 
 		echo "$TOOL_NAME $version installation was successful!"
 	) || (
